@@ -9,13 +9,23 @@
     Reads the version of each installed binary so the correct matching
     ARM64 release is always downloaded — safe to re-run after any Kiro update.
 
+    Layouts:
+      - kiro-cli 3.10+ unpacks bun, node and kas into Kiro-Cli\runtime\<version>-<id>\
+        (marked done by a .complete file). The newest complete one is used.
+      - Older versions keep bun.exe, node.exe and kas directly in Kiro-Cli.
+
     Binaries handled:
-      - node.exe    -> nodejs.org official ARM64 zip
+      - node.exe    -> nodejs.org official ARM64 zip. Skipped while kas ships any
+                       x64-only native addon (.node), since an ARM64 node can't load
+                       it. In 3.10.2 that's onnxruntime-node (x64 only), which the
+                       Knowledge tool uses for embeddings: v3 sessions run on an
+                       ARM64 node, but adding to a knowledge base fails. Use -Force
+                       to replace anyway.
       - bun.exe     -> github.com/oven-sh/bun ARM64 zip
-      - rg.exe      -> github.com/BurntSushi/ripgrep ARM64 zip (in kas\<ver>\node_modules)
+      - rg.exe      -> github.com/BurntSushi/ripgrep ARM64 zip (in kas\...\node_modules)
 
     Replaces each binary in-place with no backup — Kiro will restore the
-    original x64 version if it runs an update.
+    original x64 version if it runs an update. Close Kiro-CLI first.
 
 .PARAMETER KiroDir
     Override the Kiro-Cli installation directory (default: auto-detected).
@@ -34,7 +44,8 @@
     versions on next launch. Useful for reverting or troubleshooting.
 
 .PARAMETER Force
-    Replace even if the binary is already ARM64.
+    Replace even if the binary is already ARM64, and replace node.exe even
+    if kas has x64-only native addons.
 
 .PARAMETER WhatIf
     Show what would be replaced without making any changes.
@@ -126,6 +137,35 @@ if (-not (Test-Path $KiroDir)) {
 }
 Write-Ok "Found: $KiroDir"
 
+# kiro-cli 3.10+ unpacks its runtime into runtime\<version>-<id>\ and writes .complete
+# when done. Skip names starting with '.' (e.g. .incoming-...-replaced-..., the folder
+# the launcher moves aside when it re-extracts).
+$RuntimeDir  = $null
+$runtimeRoot = Join-Path $KiroDir "runtime"
+if (Test-Path $runtimeRoot) {
+    $RuntimeDir = Get-ChildItem $runtimeRoot -Directory |
+                  Where-Object { $_.Name -notlike '.*' -and (Test-Path (Join-Path $_.FullName ".complete")) } |
+                  Sort-Object CreationTime -Descending |
+                  Select-Object -First 1 -ExpandProperty FullName
+}
+if ($RuntimeDir) {
+    $BinDir = $RuntimeDir
+    Write-Ok "Runtime: $RuntimeDir"
+} else {
+    $BinDir = $KiroDir
+    Write-Skip "No runtime\<version> folder; using the pre-3.10 layout"
+}
+$KasDir = Join-Path $BinDir "kas"
+
+# Running binaries can't be replaced or deleted.
+$busy = @(Get-Process -ErrorAction SilentlyContinue |
+          Where-Object { $_.Path -and $_.Path.StartsWith($BinDir, [StringComparison]::OrdinalIgnoreCase) })
+if ($busy.Count -and -not $WhatIfPreference) {
+    Write-Fail "Kiro-CLI is running. Close it and re-run:"
+    $busy | ForEach-Object { Write-Host ("         pid {0,-6} {1}" -f $_.Id, $_.Name) }
+    exit 1
+}
+
 $tmpRoot = Join-Path $env:TEMP "armify-kiro"
 if (-not $WhatIfPreference) {
     New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
@@ -137,12 +177,14 @@ if ($Remove) {
     Write-Step "Removing ARM64 binaries (Kiro-CLI will re-download x64 on next launch)"
 
     $toRemove = @()
-    if (-not $SkipNode) { $toRemove += Join-Path $KiroDir "node.exe" }
-    if (-not $SkipBun)  { $toRemove += Join-Path $KiroDir "bun.exe" }
+    if (-not $SkipNode) { $toRemove += Join-Path $BinDir "node.exe" }
+    if (-not $SkipBun)  { $toRemove += Join-Path $BinDir "bun.exe" }
     if (-not $SkipRg) {
-        $rgInstances = Get-ChildItem (Join-Path $KiroDir "kas") -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue
+        $rgInstances = Get-ChildItem $KasDir -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue
         if ($rgInstances) { $toRemove += $rgInstances.FullName }
     }
+    # Without .complete, the launcher unpacks a fresh stock runtime on next launch.
+    if ($RuntimeDir) { $toRemove += Join-Path $RuntimeDir ".complete" }
 
     foreach ($f in $toRemove) {
         if (Test-Path $f) {
@@ -165,7 +207,11 @@ if ($Remove) {
 
 if (-not $SkipNode) {
     Write-Step "node.exe"
-    $nodePath = Join-Path $KiroDir "node.exe"
+    $nodePath = Join-Path $BinDir "node.exe"
+
+    # node loads kas's native addons in-process, so they must match its architecture.
+    $x64Addons = @(Get-ChildItem $KasDir -Recurse -Filter "*.node" -File -ErrorAction SilentlyContinue |
+                   Where-Object { (Get-PEArch $_.FullName) -ne "ARM64" })
 
     if (-not (Test-Path $nodePath)) {
         Write-Warn "node.exe not found at $nodePath"
@@ -176,6 +222,10 @@ if (-not $SkipNode) {
 
         if ($currentArch -eq "ARM64" -and -not $Force) {
             Write-Skip "Already ARM64, nothing to do  (use -Force to replace anyway)"
+        } elseif ($x64Addons.Count -and -not $Force) {
+            Write-Skip "Kept x64: kas has x64-only native addons an ARM64 node can't load:"
+            $x64Addons | ForEach-Object { Write-Skip "  $($_.FullName.Substring($KasDir.Length + 1))" }
+            Write-Skip "(use -Force to replace anyway; v3 sessions still run, but the Knowledge tool can't index content)"
         } else {
             # Detect installed version
             $nodeVer = (& $nodePath --version 2>&1).Trim()   # e.g. "v22.23.4"
@@ -220,7 +270,7 @@ if (-not $SkipNode) {
 
 if (-not $SkipBun) {
     Write-Step "bun.exe"
-    $bunPath = Join-Path $KiroDir "bun.exe"
+    $bunPath = Join-Path $BinDir "bun.exe"
 
     if (-not (Test-Path $bunPath)) {
         Write-Warn "bun.exe not found at $bunPath"
@@ -277,10 +327,10 @@ if (-not $SkipRg) {
     Write-Step "rg.exe (ripgrep)"
 
     # rg.exe lives inside a versioned kas directory — find all copies
-    $rgInstances = Get-ChildItem (Join-Path $KiroDir "kas") -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue
+    $rgInstances = Get-ChildItem $KasDir -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue
 
     if (-not $rgInstances) {
-        Write-Warn "rg.exe not found under $KiroDir\kas"
+        Write-Warn "rg.exe not found under $KasDir"
         Write-Warn "Run Kiro-CLI once first, then re-run this script"
     } else {
         foreach ($rg in $rgInstances) {
